@@ -12,6 +12,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::benchmark::{benchmark_sse_router, BenchmarkSseHub};
+use crate::chat::chat_router;
 
 /// Default timeout for outbound `/health` and Qdrant `/readyz` probes.
 pub const DEFAULT_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -79,11 +80,13 @@ pub struct HealthResponse {
     pub qdrant: String,
 }
 
-/// Build the production Axum [`Router`] exposing `GET /health` and benchmark SSE streaming.
+/// Build the production Axum [`Router`] exposing `GET /health`, `/v1/skills`, `/v1/chat/query`,
+/// and benchmark SSE streaming.
 pub fn service_router(health_state: HealthState, sse_hub: BenchmarkSseHub) -> Router {
     Router::new()
         .route("/health", get(health_handler))
         .with_state(health_state)
+        .merge(chat_router())
         .merge(benchmark_sse_router(sse_hub))
 }
 

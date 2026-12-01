@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod benchmark;
+pub mod chat;
 pub mod client;
 pub mod config;
 pub mod mcp;
