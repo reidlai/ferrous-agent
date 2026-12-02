@@ -18,6 +18,20 @@ use crate::telemetry::{
     estimate_token_count, genai_chat_span, instrument_chunk_stream, record_completion_tokens,
 };
 
+/// First tool call on a completion. Later calls in the same response are not exposed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelToolCall {
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// Completion text plus at most the first tool call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptWithToolsResult {
+    pub text: String,
+    pub tool_call: Option<ModelToolCall>,
+}
+
 /// Provider-agnostic completion and streaming dispatch interface.
 #[async_trait]
 pub trait CompletionDispatch: Send + Sync {
@@ -36,14 +50,21 @@ pub trait CompletionDispatch: Send + Sync {
     ) -> Result<String, AgentError>;
 
     /// Execute a unary completion prompt with registered tool definitions, respecting `cancel`.
+    ///
+    /// The result carries completion text and, when the model requested a tool, only the first
+    /// call's name and JSON arguments.
     async fn prompt_with_tools(
         &self,
         system_preamble: Option<&str>,
         prompt: &str,
         _tools: &[ToolDefinition],
         cancel: CancellationToken,
-    ) -> Result<String, AgentError> {
-        self.prompt(system_preamble, prompt, cancel).await
+    ) -> Result<PromptWithToolsResult, AgentError> {
+        let text = self.prompt(system_preamble, prompt, cancel).await?;
+        Ok(PromptWithToolsResult {
+            text,
+            tool_call: None,
+        })
     }
 
     /// Execute a streaming completion prompt, respecting `cancel`.
@@ -116,6 +137,7 @@ impl CompletionDispatch for LlmClient {
     ) -> Result<String, AgentError> {
         self.prompt_with_tools(system_preamble, prompt, &[], cancel)
             .await
+            .map(|result| result.text)
     }
 
     async fn prompt_with_tools(
@@ -124,7 +146,7 @@ impl CompletionDispatch for LlmClient {
         prompt: &str,
         tools: &[ToolDefinition],
         cancel: CancellationToken,
-    ) -> Result<String, AgentError> {
+    ) -> Result<PromptWithToolsResult, AgentError> {
         if prompt.trim().is_empty() {
             return Err(AgentError::Stream("prompt must not be empty".to_string()));
         }
@@ -147,7 +169,14 @@ impl CompletionDispatch for LlmClient {
                     Ok(response) => {
                         let text = response.text();
                         record_completion_tokens(&span, estimate_token_count(&text));
-                        Ok(text)
+                        let tool_call = response.tool_calls().next().map(|call| ModelToolCall {
+                            name: call.function.name.as_str().to_string(),
+                            arguments: tool_call_arguments(
+                                &call.function.arguments,
+                                call.function.invalid_arguments.as_deref(),
+                            ),
+                        });
+                        Ok(PromptWithToolsResult { text, tool_call })
                     }
                     Err(err) => {
                         span.record("otel.status_code", "ERROR");
@@ -189,6 +218,22 @@ impl CompletionDispatch for LlmClient {
         let adapted = adapt_rig_stream(stream, cancel);
         Ok(instrument_chunk_stream(adapted, span, started_at))
     }
+}
+
+fn tool_call_arguments(
+    arguments: &serde_json::Map<String, serde_json::Value>,
+    invalid_arguments: Option<&str>,
+) -> serde_json::Value {
+    if !arguments.is_empty() {
+        return serde_json::Value::Object(arguments.clone());
+    }
+    if let Some(raw) = invalid_arguments {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+            return parsed;
+        }
+        return serde_json::Value::String(raw.to_string());
+    }
+    serde_json::Value::Object(arguments.clone())
 }
 
 fn build_request(system_preamble: Option<&str>, prompt: &str) -> CompletionRequest {

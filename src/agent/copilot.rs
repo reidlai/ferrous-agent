@@ -4,7 +4,7 @@ use rig_core::completion::ToolDefinition;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::agent::provider::{CompletionDispatch, LlmClient};
+use crate::agent::provider::{CompletionDispatch, LlmClient, PromptWithToolsResult};
 use crate::agent::streaming::BoxedChunkStream;
 use crate::agent::AgentError;
 use crate::config::{AgentConfig, ProviderKind};
@@ -143,6 +143,7 @@ impl CopilotAgent {
                 )
                 .instrument(span)
                 .await?
+                .text
         };
         Ok(de_anonymizer.restore(&reply))
     }
@@ -225,10 +226,14 @@ mod tests {
             prompt: &str,
             tools: &[ToolDefinition],
             cancel: CancellationToken,
-        ) -> Result<String, AgentError> {
+        ) -> Result<PromptWithToolsResult, AgentError> {
             *self.recorded_tools.lock().unwrap() =
                 tools.iter().map(|t| t.name.to_string()).collect();
-            self.prompt(system_preamble, prompt, cancel).await
+            let text = self.prompt(system_preamble, prompt, cancel).await?;
+            Ok(PromptWithToolsResult {
+                text,
+                tool_call: None,
+            })
         }
 
         async fn stream_prompt(

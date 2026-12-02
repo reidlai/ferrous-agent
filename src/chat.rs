@@ -2,28 +2,56 @@
 //!
 //! - `GET /v1/skills`: returns the built-in declarative [`SkillRegistry`] catalog.
 //! - `POST /v1/chat/messages`: accepts multi-turn conversation `messages`, active `order_id`,
-//!   optional `skill`, and `order_context`; applies AD-18 sanitization; dispatches to the live
-//!   configured LLM via [`CopilotAgent`] (with the selected skill's `SKILL.md` runbook composed
-//!   into the system preamble); and falls back gracefully to the deterministic skill engine if
-//!   the configured LLM provider is unreachable or unconfigured.
+//!   optional `skill`, and `order_context`; applies AD-18 sanitization; dispatches one live LLM
+//!   turn (at most one allowlisted tool, then one follow-up) inside a 25-second budget; and falls
+//!   back to an operator-language skill reply with `failure_reason` when that call fails.
 
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use regex::Regex;
+use rig_core::tool::{Tool, ToolContext};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::copilot::CopilotAgent;
-use crate::agent::provider::LlmClient;
+use crate::agent::provider::{CompletionDispatch, LlmClient};
+use crate::agent::AgentError;
+use crate::client::FerrousApiClient;
 use crate::config::AgentConfig;
-use crate::sanitizer::ContextSanitizer;
+use crate::models::{HitlProposalCard, ProposalAction};
+use crate::sanitizer::{ContextSanitizer, DeAnonymizer};
 use crate::skills::{SkillDefinition, SkillRegistry};
+use crate::tools::{
+    FerrousToolSuite, GetOrderArgs, GetTrackingArgs, RagQueryArgs, SubmitCreditArgs,
+};
 
 const LIVE_LLM_TIMEOUT: Duration = Duration::from_secs(25);
+const CONFIGURE_PROVIDER_SENTENCE: &str =
+    "Configure Ollama or LLM_API_KEY for full generative replies.";
+const TOOL_RESULT_MARKER: &str = "TOOL_RESULT_FOLLOWS";
+const ALLOWED_LIVE_TOOLS: &[&str] = &[
+    "api_get_order_details",
+    "api_get_tracking",
+    "api_submit_credit_command",
+    "policy_rag",
+    "transcripts_rag",
+];
+const SECRET_ENV_VARS: &[&str] = &[
+    "LLM_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "OPENROUTER_API_KEY",
+    "HF_TOKEN",
+    "KANIDM_SERVICE_TOKEN",
+    "FERROUS_AUTH_TOKEN",
+];
 
 /// Public skill descriptor returned by `GET /v1/skills`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +141,9 @@ pub struct ChatMessageResponse {
     pub tool_calls: Vec<CopilotToolCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proposal: Option<CopilotProposal>,
+    /// Set only when `mode` is `skill-engine-fallback`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 /// Builds the Axum router mounting `GET /v1/skills` and `POST /v1/chat/messages`.
@@ -157,102 +188,114 @@ fn ctx_f64(ctx: &Option<Value>, key: &str) -> Option<f64> {
     ctx.as_ref()?.get(key)?.as_f64()
 }
 
-async fn try_live_llm_reply(
-    registry: &SkillRegistry,
-    skill: Option<&SkillDefinition>,
-    base_preamble: &str,
-    turn_prompt: &str,
-) -> Result<(String, String), String> {
-    let config = AgentConfig::from_env().map_err(|e| e.to_string())?;
-    let client = LlmClient::from_config(&config).map_err(|e| e.to_string())?;
-    let model_label = format!("{}:{}", client.provider(), client.model_name());
-
-    let mut builder = CopilotAgent::builder(client).preamble(base_preamble);
-    if let Some(s) = skill {
-        builder = builder.with_skills(registry, &[s.name]);
-    }
-    let agent = builder.build();
-
-    let cancel = CancellationToken::new();
-    let reply = tokio::time::timeout(LIVE_LLM_TIMEOUT, agent.prompt(turn_prompt, cancel.clone()))
-        .await
-        .map_err(|_| {
-            cancel.cancel();
-            format!("LLM request timed out after {}s", LIVE_LLM_TIMEOUT.as_secs())
-        })?
-        .map_err(|e| e.to_string())?;
-
-    let trimmed = reply.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("LLM returned an empty reply".to_string());
-    }
-    Ok((trimmed, model_label))
+struct PreparedChat {
+    order_id: String,
+    turn_prompt: String,
+    de_anonymizer: DeAnonymizer,
+    skill_name: Option<String>,
+    prior_turns: usize,
+    carrier: String,
+    route: String,
+    sla_badge: String,
+    order_status: String,
+    customer_name: String,
+    customer_ltv: f64,
+    skill_proposal: Option<CopilotProposal>,
 }
 
-async fn chat_messages_handler(Json(req): Json<ChatMessageRequest>) -> impl IntoResponse {
-    let started = Instant::now();
+enum LiveFailureKind {
+    MissingProviderOrCredential,
+    LiveCall,
+}
+
+struct LiveFailure {
+    kind: LiveFailureKind,
+    message: String,
+    provider: String,
+    model: String,
+}
+
+struct LiveSuccess {
+    reply: String,
+    model_label: String,
+    tool_calls: Vec<CopilotToolCall>,
+    tool_proposal: Option<CopilotProposal>,
+}
+
+enum LiveOutcome {
+    Answered(LiveSuccess),
+    Failed(LiveFailure),
+}
+
+struct ToolExecution {
+    output_text: String,
+    proposal: Option<CopilotProposal>,
+}
+
+fn prepare_chat(req: ChatMessageRequest) -> Result<PreparedChat, Response> {
     let order_id = req.order_id.trim().to_string();
     let raw_prompt = req.prompt.trim().to_string();
 
     if order_id.is_empty() || raw_prompt.is_empty() {
-        return (
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": "INVALID_INPUT",
                 "message": "Both order_id and prompt are required."
             })),
         )
-            .into_response();
+            .into_response());
     }
 
-    // AD-18 ingress context sanitization & PII pseudonymization
     let sanitizer = ContextSanitizer::new();
     let (sanitized_prompt, de_anonymizer) = match sanitizer.sanitize_for_llm(&raw_prompt) {
         Ok(res) => res,
         Err(err) => {
-            return (
+            return Err((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "error": "PROMPT_BLOCKED",
                     "message": format!("Prompt rejected by AD-18 sanitizer: {err}")
                 })),
             )
-                .into_response();
+                .into_response());
         }
     };
 
     let registry = SkillRegistry::builtin();
     let skill = resolve_requested_skill(&registry, req.skill.as_deref(), &sanitized_prompt);
+    let skill_name = skill.map(|definition| definition.name.to_string());
 
-    let carrier = ctx_str(&req.order_context, "carrier").unwrap_or("Olist Carrier");
-    let route = ctx_str(&req.order_context, "route").unwrap_or("Brazil Fulfillment Route");
-    let sla_badge = ctx_str(&req.order_context, "slaBadgeText").unwrap_or("Active Order");
-    let order_status = ctx_str(&req.order_context, "orderStatus").unwrap_or("in_progress");
-    let customer_name = ctx_str(&req.order_context, "customerName").unwrap_or("Customer");
+    let carrier = ctx_str(&req.order_context, "carrier")
+        .unwrap_or("Olist Carrier")
+        .to_string();
+    let route = ctx_str(&req.order_context, "route")
+        .unwrap_or("Brazil Fulfillment Route")
+        .to_string();
+    let sla_badge = ctx_str(&req.order_context, "slaBadgeText")
+        .unwrap_or("Active Order")
+        .to_string();
+    let order_status = ctx_str(&req.order_context, "orderStatus")
+        .unwrap_or("in_progress")
+        .to_string();
+    let customer_name = ctx_str(&req.order_context, "customerName")
+        .unwrap_or("Customer")
+        .to_string();
     let customer_ltv = ctx_f64(&req.order_context, "customerLtvBrl").unwrap_or(0.0);
 
-    let base_preamble = format!(
-        "You are FerrousCX Copilot assisting a customer experience operator.\n\
-         Active Order: {order_id} | Status: {order_status} | SLA: {sla_badge}\n\
-         Carrier: {carrier} | Route: {route} | Customer: {customer_name} (LTV R$ {customer_ltv:.2})\n\
-         Enforce AD-8 Sandboxed HITL: never execute financial mutations directly; propose courtesy credits (<= $20 USD) for human approval. Be concise."
-    );
-
-    // Format multi-turn conversation history + current sanitized turn
     let mut turn_prompt = String::new();
     if !req.messages.is_empty() {
         turn_prompt.push_str("Conversation history:\n");
-        for m in req.messages.iter().rev().take(8).rev() {
-            if let Ok((clean, _)) = sanitizer.sanitize_for_llm(&m.content) {
-                turn_prompt.push_str(&format!("{}: {}\n", m.role, clean));
+        for message in req.messages.iter().rev().take(8).rev() {
+            if let Ok((clean, _)) = sanitizer.sanitize_for_llm(&message.content) {
+                turn_prompt.push_str(&format!("{}: {}\n", message.role, clean));
             }
         }
         turn_prompt.push('\n');
     }
     turn_prompt.push_str(&format!("Operator: {sanitized_prompt}"));
 
-    // Optional AD-8 HITL proposal when /courtesy-credit is invoked
-    let proposal = if skill.map(|s| s.name) == Some("courtesy-credit") {
+    let skill_proposal = if skill_name.as_deref() == Some("courtesy-credit") {
         let amount_brl = if sla_badge.to_uppercase().contains("BREACH") {
             25.0
         } else {
@@ -270,18 +313,559 @@ async fn chat_messages_handler(Json(req): Json<ChatMessageRequest>) -> impl Into
         None
     };
 
-    // 1. Attempt live LLM dispatch via CopilotAgent
-    if let Ok((llm_reply, model_label)) =
-        try_live_llm_reply(&registry, skill, &base_preamble, &turn_prompt).await
-    {
-        let latency_ms = started.elapsed().as_millis().max(1) as u64;
-        let restored = de_anonymizer.restore(&llm_reply);
-        return (
-            StatusCode::OK,
-            Json(ChatMessageResponse {
-                order_id,
-                reply: restored,
-                skill_used: skill.map(|s| s.name.to_string()),
+    Ok(PreparedChat {
+        order_id,
+        turn_prompt,
+        de_anonymizer,
+        skill_name,
+        prior_turns: req.messages.len(),
+        carrier,
+        route,
+        sla_badge,
+        order_status,
+        customer_name,
+        customer_ltv,
+        skill_proposal,
+    })
+}
+
+fn breach_day_count(badge: &str) -> Option<String> {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| {
+        Regex::new(r"(?i)SLA BREACHED \(\+\s*([0-9]+(?:\.[0-9]+)?)\s*Days\)")
+            .expect("SLA breach day pattern")
+    });
+    pattern
+        .captures(badge)
+        .and_then(|caps| caps.get(1).map(|day| day.as_str().to_string()))
+}
+
+fn strip_banned_tokens(input: &str) -> String {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| {
+        Regex::new(r"(?i)TiDB|HTAP|projection|AD-8").expect("banned visible tokens")
+    });
+    pattern.replace_all(input, "").into_owned()
+}
+
+fn strip_database_suffix(raw: &str) -> String {
+    const SUFFIX: &str = " · TiDB HTAP";
+    let mut label = raw.trim().to_string();
+    loop {
+        let next = {
+            let end = label.as_str();
+            let start = end.len().saturating_sub(SUFFIX.len());
+            if end.len() >= SUFFIX.len()
+                && end.is_char_boundary(start)
+                && end[start..].eq_ignore_ascii_case(SUFFIX)
+            {
+                Some(end[..start].trim().to_string())
+            } else {
+                None
+            }
+        };
+        match next {
+            Some(stripped) => label = stripped,
+            None => break,
+        }
+    }
+    label
+}
+
+fn visible_label(raw: &str) -> String {
+    strip_banned_tokens(&strip_database_suffix(raw))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn visible_status(raw: &str) -> String {
+    let label = visible_label(raw);
+    if label.is_empty() {
+        "unknown status".to_string()
+    } else {
+        label
+    }
+}
+
+fn visible_badge(raw: &str) -> String {
+    let label = visible_label(raw);
+    if label.is_empty() {
+        "unknown badge".to_string()
+    } else {
+        label
+    }
+}
+
+fn is_delivered(status: &str) -> bool {
+    status.trim().eq_ignore_ascii_case("delivered")
+}
+
+fn is_on_time_badge(badge: &str) -> bool {
+    badge.to_ascii_uppercase().contains("ON TIME") && breach_day_count(badge).is_none()
+}
+
+fn is_late_badge(badge: &str) -> bool {
+    breach_day_count(badge).is_some() || badge.to_ascii_uppercase().contains("BREACH")
+}
+
+fn order_investigation_reply(order_id: &str, status: &str, badge: &str) -> String {
+    if is_delivered(status) && is_on_time_badge(badge) {
+        return format!(
+            "Order {order_id} was delivered on time. No lateness credit is due. Ask what arrived damaged or missing if the customer is still unhappy."
+        );
+    }
+    if is_delivered(status) {
+        if let Some(days) = breach_day_count(badge) {
+            return format!(
+                "Order {order_id} is marked delivered and was late by {days} days. Confirm that delivery date with the customer before offering a courtesy credit."
+            );
+        }
+        let badge_label = visible_badge(badge);
+        if badge.to_ascii_uppercase().contains("BREACH") {
+            return format!(
+                "Order {order_id} is marked delivered. The SLA badge says {badge_label}. Confirm that delivery date with the customer before offering a courtesy credit."
+            );
+        }
+        return format!(
+            "Order {order_id} is marked delivered. The SLA badge says {badge_label}. Check what the customer needs."
+        );
+    }
+    let status_label = visible_status(status);
+    let badge_label = visible_badge(badge);
+    let meaning = if is_late_badge(badge) {
+        "The badge says the shipment is late."
+    } else {
+        "The shipment is still open."
+    };
+    format!(
+        "Order {order_id} is {status_label}. The SLA badge says {badge_label}. {meaning} Tell the customer the next update after you check the latest scan."
+    )
+}
+
+fn courtesy_credit_reply(formatted_amount: &str) -> String {
+    format!(
+        "A courtesy credit of {formatted_amount} is ready for this order. Click Approve before any money moves."
+    )
+}
+
+fn carrier_escalation_reply(order_id: &str, carrier: &str, status: &str, badge: &str) -> String {
+    let carrier_label = visible_label(carrier);
+    let carrier_label = if carrier_label.is_empty() {
+        "The carrier".to_string()
+    } else {
+        carrier_label
+    };
+    let lateness = if is_late_badge(badge) {
+        "The shipment is late."
+    } else {
+        "The shipment is not late."
+    };
+    let status_label = visible_status(status);
+    format!(
+        "{carrier_label} is the carrier for order {order_id} ({status_label}). {lateness} Confirm escalation with an operations manager."
+    )
+}
+
+fn freeform_reply(order_id: &str, status: &str, badge: &str, missing_setup: bool) -> String {
+    if missing_setup {
+        return CONFIGURE_PROVIDER_SENTENCE.to_string();
+    }
+    let status_label = visible_status(status);
+    let badge_label = visible_badge(badge);
+    format!(
+        "Order {order_id} is {status_label}. The SLA badge says {badge_label}. The live assistant did not answer, so this summary is what the record shows. Ask the customer what they need next, or run a skill."
+    )
+}
+
+fn operator_reply(prepared: &PreparedChat, missing_setup: bool) -> String {
+    match prepared.skill_name.as_deref() {
+        Some("order-investigation") => order_investigation_reply(
+            &prepared.order_id,
+            &prepared.order_status,
+            &prepared.sla_badge,
+        ),
+        Some("courtesy-credit") => {
+            let formatted = prepared
+                .skill_proposal
+                .as_ref()
+                .map(|proposal| proposal.formatted_amount.as_str())
+                .unwrap_or("R$ 15,00");
+            courtesy_credit_reply(formatted)
+        }
+        Some("carrier-escalation") => carrier_escalation_reply(
+            &prepared.order_id,
+            &prepared.carrier,
+            &prepared.order_status,
+            &prepared.sla_badge,
+        ),
+        _ => freeform_reply(
+            &prepared.order_id,
+            &prepared.order_status,
+            &prepared.sla_badge,
+            missing_setup,
+        ),
+    }
+}
+
+fn live_preamble(prepared: &PreparedChat) -> String {
+    let carrier = visible_label(&prepared.carrier);
+    let route = visible_label(&prepared.route);
+    let status = visible_label(&prepared.order_status);
+    let badge = visible_label(&prepared.sla_badge);
+    format!(
+        "You are FerrousCX Copilot assisting a customer experience operator.\n\
+         Active Order: {order_id} | Status: {status} | SLA: {badge}\n\
+         Carrier: {carrier} | Route: {route} | Customer: {customer} (LTV R$ {ltv:.2})\n\
+         Constraint (AD-8): never execute financial mutations directly; propose courtesy credits (<= $20 USD) for human approval.\n\
+         Every reply must say what is true, what that means, and what to do next.\n\
+         Do not write TiDB, HTAP, projection, or AD-8 in the reply the specialist reads.",
+        order_id = prepared.order_id,
+        customer = prepared.customer_name,
+        ltv = prepared.customer_ltv,
+    )
+}
+
+fn env_secrets() -> Vec<String> {
+    SECRET_ENV_VARS
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
+fn redact_secrets(message: &str, secrets: &[String]) -> String {
+    let mut secrets: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    secrets.sort_by(|left, right| right.len().cmp(&left.len()).then(left.cmp(right)));
+    secrets.dedup();
+
+    let mut redacted = String::with_capacity(message.len());
+    let mut rest = message;
+    while !rest.is_empty() {
+        if let Some(secret) = secrets
+            .iter()
+            .copied()
+            .find(|secret| rest.starts_with(secret))
+        {
+            redacted.push_str("[REDACTED]");
+            rest = &rest[secret.len()..];
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        redacted.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    redacted
+}
+
+fn logged_live_error(provider: &str, model: &str, error: &str, secrets: &[String]) -> String {
+    let error = redact_secrets(error, secrets);
+    tracing::warn!(provider, model, error = %error, "live llm call failed");
+    error
+}
+
+fn failure_from_agent(err: &AgentError, provider: &str, model: &str) -> LiveFailure {
+    let kind = match err {
+        AgentError::UnsupportedProvider { .. } | AgentError::MissingCredential { .. } => {
+            LiveFailureKind::MissingProviderOrCredential
+        }
+        _ => LiveFailureKind::LiveCall,
+    };
+    LiveFailure {
+        kind,
+        message: err.to_string(),
+        provider: provider.to_string(),
+        model: model.to_string(),
+    }
+}
+
+fn tool_suite_from_env() -> FerrousToolSuite {
+    let api_url = std::env::var("FERROUS_API_URL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "http://ferrous-api:8080".to_string());
+    let token = std::env::var("KANIDM_SERVICE_TOKEN").unwrap_or_default();
+    let mut client = FerrousApiClient::new(api_url, token);
+    if let Ok(qdrant) = std::env::var("QDRANT_URL") {
+        let qdrant = qdrant.trim();
+        if !qdrant.is_empty() {
+            client = client.with_qdrant_url(qdrant);
+        }
+    }
+    FerrousToolSuite::new(Arc::new(client))
+}
+
+fn coerce_arguments(arguments: &Value) -> Value {
+    match arguments {
+        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| arguments.clone()),
+        other => other.clone(),
+    }
+}
+
+fn proposal_from_credit_card(card: &HitlProposalCard) -> Option<CopilotProposal> {
+    let ProposalAction::IssueCourtesyCredit {
+        amount_usd, reason, ..
+    } = &card.action
+    else {
+        return None;
+    };
+    Some(CopilotProposal {
+        id: card.proposal_id.to_string(),
+        amount_brl: *amount_usd,
+        formatted_amount: format!("${amount_usd:.2}"),
+        reason: reason.clone(),
+        policy_code: card
+            .policy_reference
+            .clone()
+            .unwrap_or_else(|| "OLIST-SLA-T2".to_string()),
+    })
+}
+
+async fn execute_allowlisted_tool(
+    suite: &FerrousToolSuite,
+    name: &str,
+    arguments: &Value,
+) -> Result<ToolExecution, String> {
+    let arguments = coerce_arguments(arguments);
+    let mut ctx = ToolContext::new();
+    match name {
+        "api_get_order_details" => {
+            let args: GetOrderArgs =
+                serde_json::from_value(arguments).map_err(|err| err.to_string())?;
+            let output = suite
+                .get_order
+                .call(&mut ctx, args)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(ToolExecution {
+                output_text: serde_json::to_string(&output).map_err(|err| err.to_string())?,
+                proposal: None,
+            })
+        }
+        "api_get_tracking" => {
+            let args: GetTrackingArgs =
+                serde_json::from_value(arguments).map_err(|err| err.to_string())?;
+            let output = suite
+                .get_tracking
+                .call(&mut ctx, args)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(ToolExecution {
+                output_text: serde_json::to_string(&output).map_err(|err| err.to_string())?,
+                proposal: None,
+            })
+        }
+        "policy_rag" => {
+            let args: RagQueryArgs =
+                serde_json::from_value(arguments).map_err(|err| err.to_string())?;
+            let output = suite
+                .policy_rag
+                .call(&mut ctx, args)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(ToolExecution {
+                output_text: serde_json::to_string(&output).map_err(|err| err.to_string())?,
+                proposal: None,
+            })
+        }
+        "transcripts_rag" => {
+            let args: RagQueryArgs =
+                serde_json::from_value(arguments).map_err(|err| err.to_string())?;
+            let output = suite
+                .transcripts_rag
+                .call(&mut ctx, args)
+                .await
+                .map_err(|err| err.to_string())?;
+            Ok(ToolExecution {
+                output_text: serde_json::to_string(&output).map_err(|err| err.to_string())?,
+                proposal: None,
+            })
+        }
+        "api_submit_credit_command" => {
+            let args: SubmitCreditArgs =
+                serde_json::from_value(arguments).map_err(|err| err.to_string())?;
+            let card = suite
+                .submit_credit
+                .call(&mut ctx, args)
+                .await
+                .map_err(|err| err.to_string())?;
+            let proposal = proposal_from_credit_card(&card);
+            Ok(ToolExecution {
+                output_text: serde_json::to_string(&card).map_err(|err| err.to_string())?,
+                proposal,
+            })
+        }
+        other => Err(format!("tool {other} is not allowlisted")),
+    }
+}
+
+fn reply_for_completed_tool(output_text: &str) -> String {
+    let trimmed = output_text.trim();
+    if trimmed.is_empty() {
+        "The tool completed; review the result.".to_string()
+    } else {
+        format!("The tool completed; review the result. {trimmed}")
+    }
+}
+
+async fn run_live_turn(
+    dispatch: &dyn CompletionDispatch,
+    suite: &FerrousToolSuite,
+    preamble: &str,
+    turn_prompt: &str,
+    cancel: CancellationToken,
+) -> Result<LiveSuccess, String> {
+    let definitions = suite.definitions();
+    debug_assert!(
+        definitions
+            .iter()
+            .all(|definition| !definition.name.contains("replay")),
+        "replay tools must never be registered"
+    );
+    let first = dispatch
+        .prompt_with_tools(Some(preamble), turn_prompt, &definitions, cancel.clone())
+        .await
+        .map_err(|err| err.to_string())?;
+    let model_label = format!("{}:{}", dispatch.provider(), dispatch.model_name());
+
+    let Some(call) = first.tool_call else {
+        let text = first.text.trim().to_string();
+        if text.is_empty() {
+            return Err("LLM returned an empty reply".to_string());
+        }
+        return Ok(LiveSuccess {
+            reply: text,
+            model_label,
+            tool_calls: Vec::new(),
+            tool_proposal: None,
+        });
+    };
+
+    if !ALLOWED_LIVE_TOOLS.contains(&call.name.as_str()) {
+        let text = first.text.trim().to_string();
+        if text.is_empty() {
+            return Err(format!(
+                "model requested non-allowlisted tool {}",
+                call.name
+            ));
+        }
+        return Ok(LiveSuccess {
+            reply: text,
+            model_label,
+            tool_calls: Vec::new(),
+            tool_proposal: None,
+        });
+    }
+
+    let started = Instant::now();
+    let executed = execute_allowlisted_tool(suite, &call.name, &call.arguments).await;
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (output_text, proposal, status) = match executed {
+        Ok(run) => (run.output_text, run.proposal, "ok"),
+        Err(err) => (format!("tool error: {err}"), None, "error"),
+    };
+
+    let follow_up = format!(
+        "{turn_prompt}\n\n{TOOL_RESULT_MARKER}\nTool `{}` result:\n{output_text}\n\nWrite the reply for the specialist. Do not request another tool.",
+        call.name
+    );
+    let second = dispatch
+        .prompt_with_tools(Some(preamble), &follow_up, &definitions, cancel)
+        .await
+        .map_err(|err| err.to_string())?;
+    // A tool call on the follow-up is the second call of this turn and is not executed.
+    let text = second.text.trim().to_string();
+    let text = if text.is_empty() {
+        reply_for_completed_tool(&output_text)
+    } else {
+        text
+    };
+    Ok(LiveSuccess {
+        reply: text,
+        model_label,
+        tool_calls: vec![CopilotToolCall {
+            id: format!("tc-{}", call.name),
+            tool: call.name,
+            status: status.to_string(),
+            latency_ms,
+        }],
+        tool_proposal: proposal,
+    })
+}
+
+async fn try_live_llm_reply(prepared: &PreparedChat) -> LiveOutcome {
+    let config = match AgentConfig::from_env() {
+        Ok(config) => config,
+        Err(err) => return LiveOutcome::Failed(failure_from_agent(&err, "", "")),
+    };
+    let client = match LlmClient::from_config(&config) {
+        Ok(client) => client,
+        Err(err) => {
+            return LiveOutcome::Failed(failure_from_agent(
+                &err,
+                config.provider.as_str(),
+                &config.model,
+            ));
+        }
+    };
+    let provider = client.provider().as_str().to_string();
+    let model = client.model_name().to_string();
+    let suite = tool_suite_from_env();
+    let mut preamble = live_preamble(prepared);
+    if let Some(skill_name) = prepared.skill_name.as_deref() {
+        preamble = SkillRegistry::builtin().compose_preamble(Some(&preamble), &[skill_name]);
+    }
+    let cancel = CancellationToken::new();
+    let turn = run_live_turn(
+        &client,
+        &suite,
+        &preamble,
+        &prepared.turn_prompt,
+        cancel.clone(),
+    );
+    match tokio::time::timeout(LIVE_LLM_TIMEOUT, turn).await {
+        Err(_) => {
+            cancel.cancel();
+            LiveOutcome::Failed(LiveFailure {
+                kind: LiveFailureKind::LiveCall,
+                message: format!(
+                    "LLM request timed out after {}s",
+                    LIVE_LLM_TIMEOUT.as_secs()
+                ),
+                provider,
+                model,
+            })
+        }
+        Ok(Err(message)) => LiveOutcome::Failed(LiveFailure {
+            kind: LiveFailureKind::LiveCall,
+            message,
+            provider,
+            model,
+        }),
+        Ok(Ok(success)) => LiveOutcome::Answered(success),
+    }
+}
+
+fn finish_chat(prepared: &PreparedChat, live: LiveOutcome, latency_ms: u64) -> ChatMessageResponse {
+    match live {
+        LiveOutcome::Answered(success) => {
+            let reply = visible_label(&prepared.de_anonymizer.restore(&success.reply));
+            let proposal = success
+                .tool_proposal
+                .or_else(|| prepared.skill_proposal.clone());
+            let model_label = success.model_label.clone();
+            ChatMessageResponse {
+                order_id: prepared.order_id.clone(),
+                reply,
+                skill_used: prepared.skill_name.clone(),
                 mode: "llm".to_string(),
                 model: Some(model_label.clone()),
                 latency_ms,
@@ -290,133 +874,63 @@ async fn chat_messages_handler(Json(req): Json<ChatMessageRequest>) -> impl Into
                     step: format!("Dispatched multi-turn chat to {model_label}"),
                     detail: format!(
                         "AD-18 sanitized prompt ({} prior turns) grounded in order context.",
-                        req.messages.len()
+                        prepared.prior_turns
                     ),
                     duration_ms: latency_ms,
                 }],
+                tool_calls: success.tool_calls,
+                proposal,
+                failure_reason: None,
+            }
+        }
+        LiveOutcome::Failed(failure) => {
+            let failure_reason = logged_live_error(
+                &failure.provider,
+                &failure.model,
+                &failure.message,
+                &env_secrets(),
+            );
+            let missing_setup =
+                matches!(failure.kind, LiveFailureKind::MissingProviderOrCredential);
+            let reply_body = operator_reply(prepared, missing_setup);
+            let reply = prepared.de_anonymizer.restore(&reply_body);
+            ChatMessageResponse {
+                order_id: prepared.order_id.clone(),
+                reply,
+                skill_used: prepared.skill_name.clone(),
+                mode: "skill-engine-fallback".to_string(),
+                model: None,
+                latency_ms,
+                thought_steps: vec![CopilotThoughtStep {
+                    id: "th-fallback-1".to_string(),
+                    step: "Local skill reply".to_string(),
+                    detail: format!("Live call failed: {failure_reason}"),
+                    duration_ms: latency_ms,
+                }],
                 tool_calls: vec![CopilotToolCall {
-                    id: "tc-llm-1".to_string(),
-                    tool: format!("llm.{model_label}"),
+                    id: "local-template".to_string(),
+                    tool: "local-template".to_string(),
                     status: "ok".to_string(),
                     latency_ms,
                 }],
-                proposal,
-            }),
-        )
-            .into_response();
-    }
-
-    // 2. Graceful deterministic skill-engine fallback when LLM is offline/unconfigured
-    let (reply_body, thought_steps, tool_calls) = match skill.map(|s| s.name) {
-        Some("order-investigation") => (
-            format!(
-                "[Skill: /order-investigation] Order {order_id} ({order_status}) is on route {route} via {carrier} ({sla_badge}). Customer {customer_name} (LTV R$ {customer_ltv:.2}) context verified against TiDB 9-table Olist projection."
-            ),
-            vec![CopilotThoughtStep {
-                id: "th-inv-1".to_string(),
-                step: "Execute /order-investigation runbook".to_string(),
-                detail: format!(
-                    "Inspected order {order_id} status '{order_status}', carrier '{carrier}', and route '{route}'."
-                ),
-                duration_ms: 14,
-            }],
-            vec![
-                CopilotToolCall {
-                    id: "tc-inv-1".to_string(),
-                    tool: "api_get_order_details".to_string(),
-                    status: "ok".to_string(),
-                    latency_ms: 14,
-                },
-                CopilotToolCall {
-                    id: "tc-inv-2".to_string(),
-                    tool: "api_get_tracking".to_string(),
-                    status: "ok".to_string(),
-                    latency_ms: 11,
-                },
-            ],
-        ),
-        Some("courtesy-credit") => {
-            let formatted = proposal
-                .as_ref()
-                .map(|p| p.formatted_amount.as_str())
-                .unwrap_or("R$ 15,00");
-            (
-                format!(
-                    "[Skill: /courtesy-credit] Evaluated order {order_id} ({sla_badge}) against AD-8 guardrail (<= $20 USD cap). Prepared a sandboxed HITL proposal for {formatted} awaiting explicit operator approval."
-                ),
-                vec![CopilotThoughtStep {
-                    id: "th-cc-1".to_string(),
-                    step: "Evaluate /courtesy-credit SOP & AD-8 cap".to_string(),
-                    detail: format!(
-                        "Matched '{sla_badge}' for order {order_id}; computed {formatted} concession within Tier-2 HITL guardrail."
-                    ),
-                    duration_ms: 16,
-                }],
-                vec![CopilotToolCall {
-                    id: "tc-cc-1".to_string(),
-                    tool: "policy_rag".to_string(),
-                    status: "ok".to_string(),
-                    latency_ms: 12,
-                }],
-            )
+                proposal: prepared.skill_proposal.clone(),
+                failure_reason: Some(failure_reason),
+            }
         }
-        Some("carrier-escalation") => (
-            format!(
-                "[Skill: /carrier-escalation] Drafted carrier SLA dispute packet for {carrier} on route {route} for order {order_id} ({sla_badge}). Ready for operations manager escalation."
-            ),
-            vec![CopilotThoughtStep {
-                id: "th-ce-1".to_string(),
-                step: "Execute /carrier-escalation pattern check".to_string(),
-                detail: format!(
-                    "Flagged {carrier} bottleneck on {route} for order {order_id} ({sla_badge})."
-                ),
-                duration_ms: 15,
-            }],
-            vec![CopilotToolCall {
-                id: "tc-ce-1".to_string(),
-                tool: "api_get_tracking".to_string(),
-                status: "ok".to_string(),
-                latency_ms: 15,
-            }],
-        ),
-        _ => (
-            format!(
-                "Analyzed message for order {order_id} ({order_status}, {sla_badge}): \"{sanitized_prompt}\". Carrier: {carrier} ({route}). (Live LLM provider unreachable — using local skill engine; configure Ollama or LLM_API_KEY for full generative replies, or invoke /order-investigation, /courtesy-credit, or /carrier-escalation.)"
-            ),
-            vec![CopilotThoughtStep {
-                id: "th-q-1".to_string(),
-                step: "Sanitize operator message & ground in order context".to_string(),
-                detail: format!(
-                    "AD-18 sanitized message ({} prior turns) bound to order {order_id}; local fallback active.",
-                    req.messages.len()
-                ),
-                duration_ms: 9,
-            }],
-            vec![CopilotToolCall {
-                id: "tc-q-1".to_string(),
-                tool: "api_get_order_details".to_string(),
-                status: "ok".to_string(),
-                latency_ms: 9,
-            }],
-        ),
+    }
+}
+
+async fn chat_messages_handler(Json(req): Json<ChatMessageRequest>) -> impl IntoResponse {
+    let started = Instant::now();
+    let prepared = match prepare_chat(req) {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
     };
-
-    let restored_reply = de_anonymizer.restore(&reply_body);
+    let live = try_live_llm_reply(&prepared).await;
     let latency_ms = started.elapsed().as_millis().max(1) as u64;
-
     (
         StatusCode::OK,
-        Json(ChatMessageResponse {
-            order_id,
-            reply: restored_reply,
-            skill_used: skill.map(|s| s.name.to_string()),
-            mode: "skill-engine-fallback".to_string(),
-            model: None,
-            latency_ms,
-            thought_steps,
-            tool_calls,
-            proposal,
-        }),
+        Json(finish_chat(&prepared, live, latency_ms)),
     )
         .into_response()
 }
@@ -424,7 +938,17 @@ async fn chat_messages_handler(Json(req): Json<ChatMessageRequest>) -> impl Into
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use rig_core::completion::ToolDefinition;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    use crate::agent::provider::{ModelToolCall, PromptWithToolsResult};
+    use crate::agent::streaming::BoxedChunkStream;
+    use crate::config::ProviderKind;
 
     async fn spawn_chat_server() -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -433,6 +957,48 @@ mod tests {
             let _ = axum::serve(listener, chat_router()).await;
         });
         (format!("http://{addr}"), handle)
+    }
+
+    fn prepared(prompt: &str, ctx: Value) -> PreparedChat {
+        prepare_chat(ChatMessageRequest {
+            order_id: "OL-94821-SP".to_string(),
+            prompt: prompt.to_string(),
+            messages: Vec::new(),
+            skill: None,
+            order_context: Some(ctx),
+        })
+        .expect("request should be accepted")
+    }
+
+    fn failed(kind: LiveFailureKind, message: &str) -> LiveOutcome {
+        LiveOutcome::Failed(LiveFailure {
+            kind,
+            message: message.to_string(),
+            provider: "openai".to_string(),
+            model: "gpt-4o".to_string(),
+        })
+    }
+
+    fn assert_operator_safe(reply: &str) {
+        let lower = reply.to_ascii_lowercase();
+        for banned in ["tidb", "htap", "projection", "ad-8"] {
+            assert!(
+                !lower.contains(banned),
+                "{banned} leaked into reply: {reply}"
+            );
+        }
+    }
+
+    fn assert_local_template(response: &ChatMessageResponse, failure_reason: &str) {
+        assert_eq!(response.mode, "skill-engine-fallback");
+        assert_eq!(response.failure_reason.as_deref(), Some(failure_reason));
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].id, "local-template");
+        assert_eq!(response.tool_calls[0].tool, "local-template");
+        assert!(response
+            .tool_calls
+            .iter()
+            .all(|call| !ALLOWED_LIVE_TOOLS.contains(&call.tool.as_str())));
     }
 
     #[tokio::test]
@@ -446,7 +1012,11 @@ mod tests {
         let names: Vec<&str> = body.skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["order-investigation", "courtesy-credit", "carrier-escalation"]
+            vec![
+                "order-investigation",
+                "courtesy-credit",
+                "carrier-escalation"
+            ]
         );
         assert_eq!(body.skills[0].slash_command, "/order-investigation");
         handle.abort();
@@ -484,7 +1054,22 @@ mod tests {
         assert_eq!(body.skill_used.as_deref(), Some("courtesy-credit"));
         assert!(body.proposal.is_some());
         assert!(!body.thought_steps.is_empty());
-        assert!(!body.tool_calls.is_empty());
+        match body.mode.as_str() {
+            "skill-engine-fallback" => {
+                assert!(body.failure_reason.is_some());
+                assert!(body
+                    .tool_calls
+                    .iter()
+                    .any(|call| call.id == "local-template"));
+                assert!(body.reply.contains("Approve"));
+                assert!(!body.reply.contains("AD-8"));
+                assert!(!body.reply.to_ascii_lowercase().contains("sandboxed"));
+            }
+            "llm" => {
+                assert!(body.failure_reason.is_none());
+            }
+            other => panic!("unexpected mode {other}"),
+        }
         handle.abort();
     }
 
@@ -506,5 +1091,784 @@ mod tests {
             .expect("POST /v1/chat/messages");
         assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
         handle.abort();
+    }
+
+    #[test]
+    fn order_investigation_on_time_fallback_states_no_lateness_credit() {
+        let prepared = prepared(
+            "/order-investigation",
+            serde_json::json!({
+                "orderStatus": "delivered",
+                "slaBadgeText": "DELIVERED ON TIME",
+                "carrier": "Correios SEDEX · TiDB HTAP"
+            }),
+        );
+        let reason = "live model connection refused";
+        let response = finish_chat(&prepared, failed(LiveFailureKind::LiveCall, reason), 6);
+        assert_eq!(response.skill_used.as_deref(), Some("order-investigation"));
+        assert!(response
+            .reply
+            .to_ascii_lowercase()
+            .contains("delivered on time"));
+        assert!(response.reply.contains("No lateness credit is due"));
+        assert!(response.reply.contains("damaged or missing"));
+        assert!(response.proposal.is_none());
+        assert_operator_safe(&response.reply);
+        assert_local_template(&response, reason);
+    }
+
+    #[test]
+    fn order_investigation_delivered_late_names_day_count_before_courtesy_credit() {
+        let prepared = prepared(
+            "/order-investigation",
+            serde_json::json!({
+                "orderStatus": "delivered",
+                "slaBadgeText": "SLA BREACHED (+766.1 Days)",
+                "carrier": "Correios SEDEX · TiDB HTAP"
+            }),
+        );
+        let reason = "live model connection refused";
+        let response = finish_chat(&prepared, failed(LiveFailureKind::LiveCall, reason), 6);
+        assert!(response.reply.to_ascii_lowercase().contains("delivered"));
+        assert!(response.reply.contains("766.1"));
+        assert!(response.reply.contains("late by 766.1 days"));
+        assert!(response.reply.contains(
+            "Confirm that delivery date with the customer before offering a courtesy credit"
+        ));
+        assert_operator_safe(&response.reply);
+        assert_local_template(&response, reason);
+    }
+
+    #[test]
+    fn order_investigation_unparsed_breach_badge_does_not_invent_a_day_count() {
+        let prepared = prepared(
+            "/order-investigation",
+            serde_json::json!({
+                "orderStatus": "delivered",
+                "slaBadgeText": "SLA BREACHED"
+            }),
+        );
+        let response = finish_chat(
+            &prepared,
+            failed(LiveFailureKind::LiveCall, "bad model id"),
+            4,
+        );
+        assert!(response.reply.contains("SLA BREACHED"));
+        assert!(response.reply.contains(
+            "Confirm that delivery date with the customer before offering a courtesy credit"
+        ));
+        assert!(!response.reply.contains("late by"));
+        assert_operator_safe(&response.reply);
+    }
+
+    #[test]
+    fn order_investigation_still_answers_when_provider_is_missing() {
+        let prepared = prepared(
+            "/order-investigation",
+            serde_json::json!({
+                "orderStatus": "delivered",
+                "slaBadgeText": "DELIVERED ON TIME"
+            }),
+        );
+        let response = finish_chat(
+            &prepared,
+            failed(
+                LiveFailureKind::MissingProviderOrCredential,
+                "unsupported LLM provider ''",
+            ),
+            3,
+        );
+        assert!(response.reply.contains("No lateness credit is due"));
+        assert!(!response.reply.contains("LLM_API_KEY"));
+        assert!(!response.reply.contains(CONFIGURE_PROVIDER_SENTENCE));
+        assert_operator_safe(&response.reply);
+    }
+
+    #[test]
+    fn missing_provider_or_credential_uses_configure_sentence_and_log_omits_secrets() {
+        let prepared = prepared("Where is this order?", serde_json::json!({}));
+        let response = finish_chat(
+            &prepared,
+            failed(
+                LiveFailureKind::MissingProviderOrCredential,
+                "missing credential for provider 'openai': set LLM_API_KEY or OPENAI_API_KEY",
+            ),
+            4,
+        );
+        assert_eq!(response.reply, CONFIGURE_PROVIDER_SENTENCE);
+        assert!(response.reply.contains("Ollama"));
+        assert!(response.reply.contains("LLM_API_KEY"));
+        assert_eq!(response.mode, "skill-engine-fallback");
+        assert_eq!(response.tool_calls[0].id, "local-template");
+        assert!(response.skill_used.is_none());
+
+        let secret = "sk-live-secret-value";
+        let logged = logged_live_error(
+            "openai",
+            "gpt-4o",
+            &format!("provider request failed: unauthorized {secret}"),
+            &[secret.to_string()],
+        );
+        let record = format!("provider=openai model=gpt-4o error={logged}");
+        assert!(!record.contains(secret));
+        assert!(record.contains("[REDACTED]"));
+        assert!(record.contains("provider=openai"));
+        assert!(record.contains("model=gpt-4o"));
+        assert!(!response.reply.contains(secret));
+        assert!(!response
+            .failure_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains(secret));
+    }
+
+    #[test]
+    fn freeform_live_failure_omits_configure_sentence() {
+        let prepared = prepared(
+            "Where is the package?",
+            serde_json::json!({
+                "orderStatus": "shipped",
+                "slaBadgeText": "Active Order",
+                "carrier": "Correios SEDEX · TiDB HTAP"
+            }),
+        );
+        let reason = "live model connection refused";
+        let response = finish_chat(&prepared, failed(LiveFailureKind::LiveCall, reason), 5);
+        assert!(!response.reply.contains("LLM_API_KEY"));
+        assert!(!response.reply.contains("Ollama"));
+        assert!(response.reply.contains("Ask the customer"));
+        assert_operator_safe(&response.reply);
+        assert_local_template(&response, reason);
+    }
+
+    #[test]
+    fn courtesy_credit_fallback_names_amount_and_approve_without_internal_names() {
+        let prepared = prepared(
+            "/courtesy-credit",
+            serde_json::json!({
+                "orderStatus": "shipped",
+                "slaBadgeText": "SLA BREACHED (+8.4 Days)"
+            }),
+        );
+        let reason = "live model connection refused";
+        let response = finish_chat(&prepared, failed(LiveFailureKind::LiveCall, reason), 7);
+        assert_eq!(response.skill_used.as_deref(), Some("courtesy-credit"));
+        let proposal = response.proposal.as_ref().expect("proposal card");
+        assert_eq!(proposal.formatted_amount, "R$ 25,00");
+        assert!(response.reply.contains("R$ 25,00"));
+        assert!(response.reply.contains("Approve"));
+        assert!(response.reply.to_ascii_lowercase().contains("money"));
+        assert!(!response.reply.contains("AD-8"));
+        assert!(!response.reply.to_ascii_lowercase().contains("sandboxed"));
+        assert_operator_safe(&response.reply);
+        assert_local_template(&response, reason);
+    }
+
+    #[test]
+    fn carrier_escalation_fallback_strips_database_suffix_and_asks_operations_manager() {
+        let prepared = prepared(
+            "/carrier-escalation",
+            serde_json::json!({
+                "orderStatus": "delivered",
+                "slaBadgeText": "SLA BREACHED (+766.1 Days)",
+                "carrier": "Correios SEDEX · TiDB HTAP"
+            }),
+        );
+        let reason = "live model connection refused";
+        let response = finish_chat(&prepared, failed(LiveFailureKind::LiveCall, reason), 5);
+        assert!(response.reply.contains("Correios SEDEX"));
+        assert!(response.reply.contains("The shipment is late."));
+        assert!(response
+            .reply
+            .contains("Confirm escalation with an operations manager"));
+        assert!(!response.reply.contains(" · TiDB HTAP"));
+        assert_operator_safe(&response.reply);
+        assert_local_template(&response, reason);
+    }
+
+    #[test]
+    fn live_turn_budget_is_twenty_five_seconds() {
+        assert_eq!(LIVE_LLM_TIMEOUT, Duration::from_secs(25));
+    }
+
+    #[tokio::test]
+    async fn live_turn_runs_one_allowlisted_credit_tool_and_ignores_a_second_call() {
+        let api_hit = Arc::new(AtomicBool::new(false));
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.expect("api bind");
+        let api_addr = api_listener.local_addr().expect("api addr");
+        let api_flag = Arc::clone(&api_hit);
+        let api_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = api_listener.accept().await else {
+                    break;
+                };
+                api_flag.store(true, Ordering::SeqCst);
+                let body = b"{}";
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(body).await;
+            }
+        });
+
+        let llm_hits = Arc::new(AtomicUsize::new(0));
+        let first_body = Arc::new(std::sync::Mutex::new(String::new()));
+        let app = {
+            let llm_hits = Arc::clone(&llm_hits);
+            let first_body = Arc::clone(&first_body);
+            axum::Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let llm_hits = Arc::clone(&llm_hits);
+                    let first_body = Arc::clone(&first_body);
+                    async move {
+                        let raw = body.to_string();
+                        let n = llm_hits.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            *first_body.lock().expect("lock") = raw.clone();
+                        }
+                        if raw.contains(TOOL_RESULT_MARKER) {
+                            Json(serde_json::json!({
+                                "id": "chatcmpl-2",
+                                "object": "chat.completion",
+                                "created": 1700000000,
+                                "model": "gpt-4o-mini",
+                                "choices": [{
+                                    "index": 0,
+                                    "finish_reason": "stop",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "The courtesy credit proposal is ready for the specialist.",
+                                        "tool_calls": [{
+                                            "id": "call_followup",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "api_get_tracking",
+                                                "arguments": "{\"order_id\":\"OL-94821\"}"
+                                            }
+                                        }]
+                                    }
+                                }],
+                                "usage": {"prompt_tokens": 8, "completion_tokens": 6, "total_tokens": 14}
+                            }))
+                        } else {
+                            Json(serde_json::json!({
+                                "id": "chatcmpl-1",
+                                "object": "chat.completion",
+                                "created": 1700000000,
+                                "model": "gpt-4o-mini",
+                                "choices": [{
+                                    "index": 0,
+                                    "finish_reason": "tool_calls",
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [
+                                            {
+                                                "id": "call_credit",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "api_submit_credit_command",
+                                                    "arguments": "{\"order_id\":\"OL-94821\",\"amount_usd\":15.0,\"reason\":\"Late delivery\"}"
+                                                }
+                                            },
+                                            {
+                                                "id": "call_order",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "api_get_order_details",
+                                                    "arguments": "{\"order_id\":\"OL-94821\"}"
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }],
+                                "usage": {"prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9}
+                            }))
+                        }
+                    }
+                }),
+            )
+        };
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.expect("llm bind");
+        let llm_addr = llm_listener.local_addr().expect("llm addr");
+        let llm_task = tokio::spawn(async move {
+            let _ = axum::serve(llm_listener, app).await;
+        });
+
+        let mut pairs = std::collections::HashMap::new();
+        pairs.insert("LLM_PROVIDER".to_string(), "openai".to_string());
+        pairs.insert("LLM_MODEL".to_string(), "gpt-4o-mini".to_string());
+        pairs.insert("OPENAI_API_KEY".to_string(), "sk-test".to_string());
+        pairs.insert("LLM_API_BASE".to_string(), format!("http://{llm_addr}/v1"));
+        let config = AgentConfig::from_map(&pairs).expect("config");
+        let client = LlmClient::from_config(&config).expect("client");
+        let suite = FerrousToolSuite::new(Arc::new(FerrousApiClient::new(
+            format!("http://{api_addr}"),
+            "tok",
+        )));
+
+        let success = run_live_turn(
+            &client,
+            &suite,
+            "You are FerrousCX Copilot. Constraint (AD-8): propose credits for human approval.",
+            "Operator: offer a courtesy credit",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("live turn should finish");
+
+        assert_eq!(llm_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            success.reply,
+            "The courtesy credit proposal is ready for the specialist."
+        );
+        assert_eq!(success.tool_calls.len(), 1);
+        assert_eq!(success.tool_calls[0].tool, "api_submit_credit_command");
+        assert_eq!(success.tool_calls[0].status, "ok");
+        assert!(success.tool_calls[0].latency_ms < 5_000);
+        let proposal = success.tool_proposal.expect("credit tool fills proposal");
+        assert!((proposal.amount_brl - 15.0).abs() < f64::EPSILON);
+        assert_eq!(proposal.reason, "Late delivery");
+        assert!(
+            !api_hit.load(Ordering::SeqCst),
+            "credit tool must not call the API"
+        );
+
+        let captured = first_body.lock().expect("lock").clone();
+        for tool in ALLOWED_LIVE_TOOLS {
+            assert!(captured.contains(tool), "live turn should register {tool}");
+        }
+        assert!(!captured.contains("replay"));
+
+        api_task.abort();
+        llm_task.abort();
+    }
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, &str)]) -> Self {
+            let saved = pairs
+                .iter()
+                .map(|(key, _)| (*key, std::env::var(key).ok()))
+                .collect();
+            for (key, value) in pairs {
+                // SAFETY: Drop restores each variable before the test returns.
+                unsafe { std::env::set_var(key, value) }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, previous) in &self.saved {
+                unsafe {
+                    match previous {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    struct ScriptedDispatch {
+        results: Mutex<Vec<PromptWithToolsResult>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl ScriptedDispatch {
+        fn new(results: Vec<PromptWithToolsResult>) -> Self {
+            Self {
+                results: Mutex::new(results),
+                prompts: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn prompts(&self) -> Vec<String> {
+            self.prompts.lock().expect("prompts").clone()
+        }
+    }
+
+    #[async_trait]
+    impl CompletionDispatch for ScriptedDispatch {
+        fn provider(&self) -> ProviderKind {
+            ProviderKind::OpenAi
+        }
+
+        fn model_name(&self) -> &str {
+            "scripted-test"
+        }
+
+        async fn prompt(
+            &self,
+            system_preamble: Option<&str>,
+            prompt: &str,
+            cancel: CancellationToken,
+        ) -> Result<String, AgentError> {
+            self.prompt_with_tools(system_preamble, prompt, &[], cancel)
+                .await
+                .map(|result| result.text)
+        }
+
+        async fn prompt_with_tools(
+            &self,
+            _system_preamble: Option<&str>,
+            prompt: &str,
+            _tools: &[ToolDefinition],
+            _cancel: CancellationToken,
+        ) -> Result<PromptWithToolsResult, AgentError> {
+            self.prompts
+                .lock()
+                .expect("prompts")
+                .push(prompt.to_string());
+            let mut results = self.results.lock().expect("results");
+            if results.is_empty() {
+                return Err(AgentError::Stream(
+                    "no scripted completion left".to_string(),
+                ));
+            }
+            Ok(results.remove(0))
+        }
+
+        async fn stream_prompt(
+            &self,
+            _system_preamble: Option<&str>,
+            _prompt: &str,
+            _cancel: CancellationToken,
+        ) -> Result<BoxedChunkStream, AgentError> {
+            let _ = self;
+            Err(AgentError::Stream("unused".to_string()))
+        }
+    }
+
+    fn text_result(text: &str) -> PromptWithToolsResult {
+        PromptWithToolsResult {
+            text: text.to_string(),
+            tool_call: None,
+        }
+    }
+
+    fn tool_result(name: &str, arguments: Value, text: &str) -> PromptWithToolsResult {
+        PromptWithToolsResult {
+            text: text.to_string(),
+            tool_call: Some(ModelToolCall {
+                name: name.to_string(),
+                arguments,
+            }),
+        }
+    }
+
+    fn offline_suite() -> FerrousToolSuite {
+        FerrousToolSuite::new(Arc::new(FerrousApiClient::new(
+            "http://127.0.0.1:9".to_string(),
+            "tok",
+        )))
+    }
+
+    #[test]
+    fn answered_finish_chat_strips_restored_reply() {
+        let prepared = prepared(
+            "Where is the package?",
+            serde_json::json!({
+                "orderStatus": "shipped",
+                "slaBadgeText": "Active Order"
+            }),
+        );
+        let response = finish_chat(
+            &prepared,
+            LiveOutcome::Answered(LiveSuccess {
+                reply: "The package is shipped. tidb HTAP Projection ad-8".to_string(),
+                model_label: "openai:gpt-4o-mini".to_string(),
+                tool_calls: vec![CopilotToolCall {
+                    id: "tc-api_get_tracking".to_string(),
+                    tool: "api_get_tracking".to_string(),
+                    status: "ok".to_string(),
+                    latency_ms: 3,
+                }],
+                tool_proposal: None,
+            }),
+            11,
+        );
+        assert_eq!(response.mode, "llm");
+        assert_eq!(response.model.as_deref(), Some("openai:gpt-4o-mini"));
+        assert!(response.failure_reason.is_none());
+        assert_eq!(response.reply, "The package is shipped.");
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].tool, "api_get_tracking");
+        assert_operator_safe(&response.reply);
+    }
+
+    #[test]
+    fn order_investigation_open_order_says_the_shipment_is_still_open() {
+        let prepared = prepared(
+            "/order-investigation",
+            serde_json::json!({
+                "orderStatus": "shipped",
+                "slaBadgeText": "Active Order"
+            }),
+        );
+        let response = finish_chat(
+            &prepared,
+            failed(LiveFailureKind::LiveCall, "live model connection refused"),
+            4,
+        );
+        assert!(response.reply.contains("is shipped"));
+        assert!(response.reply.contains("Active Order"));
+        assert!(response.reply.contains("The shipment is still open."));
+        assert!(!response.reply.contains("marked delivered"));
+        assert_operator_safe(&response.reply);
+    }
+
+    #[test]
+    fn order_investigation_delivered_other_badge_does_not_say_still_open() {
+        let prepared = prepared(
+            "/order-investigation",
+            serde_json::json!({
+                "orderStatus": "delivered",
+                "slaBadgeText": "Ready for pickup"
+            }),
+        );
+        let response = finish_chat(
+            &prepared,
+            failed(LiveFailureKind::LiveCall, "live model connection refused"),
+            4,
+        );
+        assert!(response.reply.contains("marked delivered"));
+        assert!(response.reply.contains("Ready for pickup"));
+        assert!(response.reply.contains("Check what the customer needs"));
+        assert!(!response.reply.contains("still open"));
+        assert_operator_safe(&response.reply);
+    }
+
+    #[test]
+    fn blank_status_and_badge_after_strip_use_unknown_labels() {
+        let prepared = prepared(
+            "/order-investigation",
+            serde_json::json!({
+                "orderStatus": "TiDB",
+                "slaBadgeText": "HTAP"
+            }),
+        );
+        let response = finish_chat(
+            &prepared,
+            failed(LiveFailureKind::LiveCall, "live model connection refused"),
+            4,
+        );
+        assert!(response.reply.contains("unknown status"));
+        assert!(response.reply.contains("unknown badge"));
+        assert!(response.reply.contains("The shipment is still open."));
+        assert_operator_safe(&response.reply);
+    }
+
+    #[test]
+    fn carrier_escalation_not_late_names_the_carrier_without_database_tokens() {
+        let prepared = prepared(
+            "/carrier-escalation",
+            serde_json::json!({
+                "orderStatus": "shipped",
+                "slaBadgeText": "Active Order",
+                "carrier": "Correios SEDEX · tidb htap"
+            }),
+        );
+        let response = finish_chat(
+            &prepared,
+            failed(LiveFailureKind::LiveCall, "live model connection refused"),
+            5,
+        );
+        assert!(response.reply.contains("Correios SEDEX is the carrier"));
+        assert!(response.reply.contains("The shipment is not late."));
+        assert!(!response.reply.contains('·'));
+        assert_operator_safe(&response.reply);
+    }
+
+    #[test]
+    fn live_preamble_grounds_the_order_and_strips_context_labels() {
+        let prepared = prepared(
+            "Where is the package?",
+            serde_json::json!({
+                "orderStatus": "shipped",
+                "slaBadgeText": "Active Order",
+                "carrier": "Correios SEDEX · tidb htap",
+                "route": "Brazil projection route",
+                "customerName": "Ada Lovelace",
+                "customerLtvBrl": 42.5
+            }),
+        );
+        let preamble = live_preamble(&prepared);
+        assert!(preamble.contains("Active Order: OL-94821-SP"));
+        assert!(preamble.contains("Status: shipped"));
+        assert!(preamble.contains("SLA: Active Order"));
+        assert!(preamble.contains("Carrier: Correios SEDEX |"));
+        assert!(preamble.contains("Route: Brazil route |"));
+        assert!(preamble.contains("Customer: Ada Lovelace"));
+        assert!(preamble.contains("LTV R$ 42.50"));
+        assert!(preamble.contains("what is true"));
+        assert!(preamble.contains("Do not write TiDB"));
+    }
+
+    #[test]
+    fn finish_chat_redacts_short_secrets_and_prefix_secrets() {
+        let short = "zz25";
+        let long = "zz25-longer-token";
+        let _guard = EnvGuard::set(&[("LLM_API_KEY", short), ("OPENAI_API_KEY", long)]);
+        let prepared = prepared("Where is this order?", serde_json::json!({}));
+        let response = finish_chat(
+            &prepared,
+            failed(
+                LiveFailureKind::LiveCall,
+                &format!("provider request failed: {short} then {long}"),
+            ),
+            4,
+        );
+        let reason = response.failure_reason.expect("failure reason");
+        assert!(reason.contains("[REDACTED] then [REDACTED]"));
+        assert!(!reason.contains(short));
+        assert!(!reason.contains("longer-token"));
+    }
+
+    #[tokio::test]
+    async fn live_turn_keeps_text_when_first_tool_is_not_allowlisted() {
+        let dispatch = ScriptedDispatch::new(vec![tool_result(
+            "replay_order",
+            serde_json::json!({}),
+            "The order record is enough. Ask the customer what they need next.",
+        )]);
+        let success = run_live_turn(
+            &dispatch,
+            &offline_suite(),
+            "preamble",
+            "Operator: investigate",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("non-allowlisted tool should keep the model text");
+        assert_eq!(
+            success.reply,
+            "The order record is enough. Ask the customer what they need next."
+        );
+        assert!(success.tool_calls.is_empty());
+        assert!(success.tool_proposal.is_none());
+        assert_eq!(dispatch.prompts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_turn_tool_error_still_returns_the_follow_up() {
+        let dispatch = ScriptedDispatch::new(vec![
+            tool_result("api_get_order_details", serde_json::json!({}), ""),
+            text_result("I could not read the order. Ask the customer for the order number."),
+        ]);
+        let success = run_live_turn(
+            &dispatch,
+            &offline_suite(),
+            "preamble",
+            "Operator: investigate",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("tool error should still return the follow-up");
+        assert_eq!(success.tool_calls.len(), 1);
+        assert_eq!(success.tool_calls[0].tool, "api_get_order_details");
+        assert_eq!(success.tool_calls[0].status, "error");
+        assert!(success.tool_proposal.is_none());
+        assert_eq!(
+            success.reply,
+            "I could not read the order. Ask the customer for the order number."
+        );
+        let prompts = dispatch.prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("tool error"));
+    }
+
+    #[tokio::test]
+    async fn live_turn_empty_follow_up_keeps_the_tool_proposal() {
+        let dispatch = ScriptedDispatch::new(vec![
+            tool_result(
+                "api_submit_credit_command",
+                serde_json::json!({
+                    "order_id": "OL-94821",
+                    "amount_usd": 15.0,
+                    "reason": "Late delivery"
+                }),
+                "",
+            ),
+            text_result("   "),
+        ]);
+        let success = run_live_turn(
+            &dispatch,
+            &offline_suite(),
+            "preamble",
+            "Operator: offer a courtesy credit",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("empty follow-up should keep the proposal");
+        assert_eq!(success.tool_calls[0].tool, "api_submit_credit_command");
+        assert_eq!(success.tool_calls[0].status, "ok");
+        let proposal = success.tool_proposal.expect("proposal kept");
+        assert!((proposal.amount_brl - 15.0).abs() < f64::EPSILON);
+        assert!(success
+            .reply
+            .contains("The tool completed; review the result."));
+        assert!(success.reply.contains("Late delivery"));
+    }
+
+    #[tokio::test]
+    async fn live_turn_runs_one_allowlisted_order_tool() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("api bind");
+        let addr = listener.local_addr().expect("api addr");
+        let body = r#"{"order_id":"ORD-77","customer_id":"C-9","status":"IN_TRANSIT","total_amount_cents":5000,"currency":"BRL"}"#;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(body.as_bytes()).await;
+        });
+
+        let dispatch = ScriptedDispatch::new(vec![
+            tool_result(
+                "api_get_order_details",
+                serde_json::json!({"order_id": "ORD-77"}),
+                "",
+            ),
+            text_result("Order ORD-77 is in transit. Ask the customer what they need next."),
+        ]);
+        let suite = FerrousToolSuite::new(Arc::new(FerrousApiClient::new(
+            format!("http://{addr}"),
+            "tok",
+        )));
+        let success = run_live_turn(
+            &dispatch,
+            &suite,
+            "preamble",
+            "Operator: where is the order?",
+            CancellationToken::new(),
+        )
+        .await
+        .expect("order tool turn");
+        assert_eq!(success.tool_calls.len(), 1);
+        assert_eq!(success.tool_calls[0].tool, "api_get_order_details");
+        assert_eq!(success.tool_calls[0].status, "ok");
+        assert!(success.tool_proposal.is_none());
+        assert_eq!(
+            success.reply,
+            "Order ORD-77 is in transit. Ask the customer what they need next."
+        );
+        let prompts = dispatch.prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("ORD-77"));
+        assert!(prompts[1].contains("IN_TRANSIT"));
+        server.abort();
     }
 }
