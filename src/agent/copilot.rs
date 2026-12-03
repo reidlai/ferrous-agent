@@ -4,7 +4,7 @@ use rig_core::completion::ToolDefinition;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::agent::provider::{CompletionDispatch, LlmClient, PromptWithToolsResult};
+use crate::agent::provider::{CompletionDispatch, LlmClient};
 use crate::agent::streaming::BoxedChunkStream;
 use crate::agent::AgentError;
 use crate::config::{AgentConfig, ProviderKind};
@@ -176,6 +176,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::agent::provider::PromptWithToolsResult;
     use crate::agent::streaming::{adapt_token_stream, StreamChunk};
 
     struct MockDispatch {

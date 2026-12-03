@@ -237,6 +237,7 @@ struct ToolExecution {
     proposal: Option<CopilotProposal>,
 }
 
+#[allow(clippy::result_large_err)]
 fn prepare_chat(req: ChatMessageRequest) -> Result<PreparedChat, Response> {
     let order_id = req.order_id.trim().to_string();
     let raw_prompt = req.prompt.trim().to_string();
