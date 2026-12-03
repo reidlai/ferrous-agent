@@ -96,8 +96,8 @@ impl McpRegistryConfig {
     /// Parses and validates an `mcp-servers.toml` string, enforcing AD-24 (Streamable HTTP only)
     /// and AD-8 (no direct financial mutation tools in `allowed_tools`).
     pub fn from_toml_str(raw: &str) -> Result<Self, McpClientError> {
-        let cfg: Self =
-            toml::from_str(raw).map_err(|e| McpClientError::Config(format!("invalid TOML: {e}")))?;
+        let cfg: Self = toml::from_str(raw)
+            .map_err(|e| McpClientError::Config(format!("invalid TOML: {e}")))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -105,10 +105,7 @@ impl McpRegistryConfig {
     /// Loads and validates `mcp-servers.toml` from disk.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, McpClientError> {
         let raw = std::fs::read_to_string(path.as_ref()).map_err(|e| {
-            McpClientError::Config(format!(
-                "failed to read '{}': {e}",
-                path.as_ref().display()
-            ))
+            McpClientError::Config(format!("failed to read '{}': {e}", path.as_ref().display()))
         })?;
         Self::from_toml_str(&raw)
     }
@@ -221,9 +218,8 @@ impl McpStreamableHttpClient {
         );
 
         if let Some(ref token) = self.bearer_token {
-            let val = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|e| {
-                McpClientError::Config(format!("invalid bearer token header: {e}"))
-            })?;
+            let val = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|e| McpClientError::Config(format!("invalid bearer token header: {e}")))?;
             headers.insert(AUTHORIZATION, val);
         }
 
@@ -359,8 +355,7 @@ impl McpStreamableHttpClient {
             .sanitizer
             .sanitize_for_llm(&args_str)
             .map_err(|alert| McpClientError::SanitizerBlocked(format!("{alert:?}")))?;
-        let sanitized_args: Value =
-            serde_json::from_str(&sanitized_args_str).unwrap_or(arguments);
+        let sanitized_args: Value = serde_json::from_str(&sanitized_args_str).unwrap_or(arguments);
 
         let result = self
             .rpc_call(
@@ -425,7 +420,8 @@ impl McpClientPool {
                 Ok(c) => Arc::new(c),
                 Err(err) => {
                     warn!(server = %srv.name, error = %err, "Failed to build MCP client; degrading gracefully");
-                    pool.failed_servers.push((srv.name.clone(), err.to_string()));
+                    pool.failed_servers
+                        .push((srv.name.clone(), err.to_string()));
                     continue;
                 }
             };
@@ -450,7 +446,8 @@ impl McpClientPool {
                         error = %err,
                         "MCP server unreachable during discovery; continuing with remaining healthy servers (CAP-5)"
                     );
-                    pool.failed_servers.push((srv.name.clone(), err.to_string()));
+                    pool.failed_servers
+                        .push((srv.name.clone(), err.to_string()));
                 }
             }
         }
@@ -477,13 +474,13 @@ impl McpClientPool {
         arguments: Value,
         traceparent: Option<&str>,
     ) -> Result<String, McpClientError> {
-        let (_, client) = self
-            .tools
-            .get(tool_name)
-            .ok_or_else(|| McpClientError::ToolNotAllowed {
-                server: "pool".into(),
-                tool: tool_name.to_string(),
-            })?;
+        let (_, client) =
+            self.tools
+                .get(tool_name)
+                .ok_or_else(|| McpClientError::ToolNotAllowed {
+                    server: "pool".into(),
+                    tool: tool_name.to_string(),
+                })?;
         client.call_tool(tool_name, arguments, traceparent).await
     }
 }

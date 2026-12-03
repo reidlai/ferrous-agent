@@ -3,12 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use axum::{
-    extract::State,
-    http::HeaderMap,
-    routing::post,
-    Json, Router,
-};
+use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
 use ferrous_agent::mcp::{McpClientError, McpClientPool, McpRegistryConfig};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -38,7 +33,11 @@ async fn mock_mcp_handler(
         .and_then(|v| v.to_str().ok())
         .map(String::from);
 
-    state.recorded_headers.lock().unwrap().push((method.clone(), auth, tp));
+    state
+        .recorded_headers
+        .lock()
+        .unwrap()
+        .push((method.clone(), auth, tp));
 
     match method.as_str() {
         "tools/list" => Json(json!({
@@ -168,7 +167,11 @@ allowed_tools = ["check_erp"]
 
     // CAP-1 + CAP-3: valid call succeeds and masks PII in MCP tool output
     let output = pool
-        .call_tool("get_order", json!({"order_id": "ord-777"}), Some(traceparent))
+        .call_tool(
+            "get_order",
+            json!({"order_id": "ord-777"}),
+            Some(traceparent),
+        )
         .await
         .unwrap();
     assert!(output.contains("ord-777"));
