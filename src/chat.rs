@@ -2,9 +2,12 @@
 //!
 //! - `GET /v1/skills`: returns the built-in declarative [`SkillRegistry`] catalog.
 //! - `POST /v1/chat/messages`: accepts multi-turn conversation `messages`, active `order_id`,
-//!   optional `skill`, and `order_context`; applies AD-18 sanitization; dispatches one live LLM
-//!   turn (at most one allowlisted tool, then one follow-up) inside a 25-second budget; and falls
-//!   back to an operator-language skill reply with `failure_reason` when that call fails.
+//!   optional `skill`, and `order_context`; applies AD-18 sanitization; answers HITL credit
+//!   follow-ups from `proposedCreditBrl` without a live call when possible; otherwise dispatches
+//!   one live LLM turn (at most one allowlisted tool, then one follow-up) inside a 25-second
+//!   budget and falls back to an operator-language skill reply when that call fails. Thought
+//!   Process details stay specialist-readable; raw provider errors are logged and returned only
+//!   in `failure_reason`.
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -200,6 +203,8 @@ struct PreparedChat {
     order_status: String,
     customer_name: String,
     customer_ltv: f64,
+    /// HITL card amount from the canvas when the operator already has a proposal visible.
+    proposed_credit_brl: Option<f64>,
     skill_proposal: Option<CopilotProposal>,
 }
 
@@ -282,6 +287,8 @@ fn prepare_chat(req: ChatMessageRequest) -> Result<PreparedChat, Response> {
         .unwrap_or("Customer")
         .to_string();
     let customer_ltv = ctx_f64(&req.order_context, "customerLtvBrl").unwrap_or(0.0);
+    let proposed_credit_brl = ctx_f64(&req.order_context, "proposedCreditBrl")
+        .filter(|amount| amount.is_finite() && *amount > 0.0);
 
     let mut turn_prompt = String::new();
     if !req.messages.is_empty() {
@@ -296,12 +303,14 @@ fn prepare_chat(req: ChatMessageRequest) -> Result<PreparedChat, Response> {
     turn_prompt.push_str(&format!("Operator: {sanitized_prompt}"));
 
     let skill_proposal = if skill_name.as_deref() == Some("courtesy-credit") {
-        let amount_brl = if sla_badge.to_uppercase().contains("BREACH") {
-            25.0
-        } else {
-            15.0
-        };
-        let formatted = format!("R$ {:.2}", amount_brl).replace('.', ",");
+        let amount_brl = proposed_credit_brl.unwrap_or_else(|| {
+            if sla_badge.to_uppercase().contains("BREACH") {
+                25.0
+            } else {
+                15.0
+            }
+        });
+        let formatted = format_brl(amount_brl);
         Some(CopilotProposal {
             id: format!("prop-skill-{}", order_id.to_lowercase()),
             amount_brl,
@@ -325,8 +334,13 @@ fn prepare_chat(req: ChatMessageRequest) -> Result<PreparedChat, Response> {
         order_status,
         customer_name,
         customer_ltv,
+        proposed_credit_brl,
         skill_proposal,
     })
+}
+
+fn format_brl(amount: f64) -> String {
+    format!("R$ {:.2}", amount).replace('.', ",")
 }
 
 fn breach_day_count(badge: &str) -> Option<String> {
@@ -467,14 +481,45 @@ fn carrier_escalation_reply(order_id: &str, carrier: &str, status: &str, badge: 
     )
 }
 
-fn freeform_reply(order_id: &str, status: &str, badge: &str, missing_setup: bool) -> String {
+fn asks_about_credit_amount(prepared: &PreparedChat) -> bool {
+    let prompt_lower = prepared.turn_prompt.to_ascii_lowercase();
+    let mentions_amount_or_approve = ["approve", "credit", "29,80", "29.80", "r$"]
+        .iter()
+        .any(|token| prompt_lower.contains(token));
+    let asks_why = prompt_lower.contains("why") || prompt_lower.contains("but why");
+    mentions_amount_or_approve && (asks_why || prompt_lower.contains("approve"))
+}
+
+/// Freeform credit Q&A that can be answered from the canvas HITL amount without a live model.
+fn can_answer_credit_follow_up(prepared: &PreparedChat) -> bool {
+    prepared.skill_name.is_none()
+        && asks_about_credit_amount(prepared)
+        && prepared
+            .proposed_credit_brl
+            .or_else(|| prepared.skill_proposal.as_ref().map(|p| p.amount_brl))
+            .is_some()
+}
+
+fn freeform_reply(prepared: &PreparedChat, missing_setup: bool) -> String {
     if missing_setup {
         return CONFIGURE_PROVIDER_SENTENCE.to_string();
     }
-    let status_label = visible_status(status);
-    let badge_label = visible_badge(badge);
+    if asks_about_credit_amount(prepared) {
+        if let Some(amount) = prepared
+            .proposed_credit_brl
+            .or_else(|| prepared.skill_proposal.as_ref().map(|p| p.amount_brl))
+        {
+            let formatted = format_brl(amount);
+            return format!(
+                "The Approve button shows {formatted} because that is the courtesy credit already on this order's HITL card for the SLA breach (freight-equivalent retention credit). Click Approve only if you agree that amount should move."
+            );
+        }
+    }
+    let status_label = visible_status(&prepared.order_status);
+    let badge_label = visible_badge(&prepared.sla_badge);
     format!(
-        "Order {order_id} is {status_label}. The SLA badge says {badge_label}. The live assistant did not answer, so this summary is what the record shows. Ask the customer what they need next, or run a skill."
+        "Order {} is {status_label}. The SLA badge says {badge_label}. The live assistant did not answer, so this summary is what the record shows. Ask the customer what they need next, or run a skill.",
+        prepared.order_id
     )
 }
 
@@ -499,13 +544,27 @@ fn operator_reply(prepared: &PreparedChat, missing_setup: bool) -> String {
             &prepared.order_status,
             &prepared.sla_badge,
         ),
-        _ => freeform_reply(
-            &prepared.order_id,
-            &prepared.order_status,
-            &prepared.sla_badge,
-            missing_setup,
-        ),
+        _ => freeform_reply(prepared, missing_setup),
     }
+}
+
+/// Specialist-readable Thought Process detail. Raw provider payloads stay in `failure_reason` / logs.
+fn operator_facing_live_failure_detail(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("not available in your region")
+        || (lower.contains("403") && lower.contains("region"))
+        || lower.contains("geo restriction")
+    {
+        return "Live assistant could not use a model in this region. Returned a local skill summary for the specialist.".to_string();
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "Live assistant timed out. Returned a local skill summary for the specialist."
+            .to_string();
+    }
+    if lower.contains("403") || lower.contains("forbidden") {
+        return "Live assistant was blocked by the provider. Returned a local skill summary for the specialist.".to_string();
+    }
+    "Live assistant did not answer. Returned a local skill summary for the specialist.".to_string()
 }
 
 fn live_preamble(prepared: &PreparedChat) -> String {
@@ -903,8 +962,8 @@ fn finish_chat(prepared: &PreparedChat, live: LiveOutcome, latency_ms: u64) -> C
                 latency_ms,
                 thought_steps: vec![CopilotThoughtStep {
                     id: "th-fallback-1".to_string(),
-                    step: "Local skill reply".to_string(),
-                    detail: format!("Live call failed: {failure_reason}"),
+                    step: "Local skill summary".to_string(),
+                    detail: operator_facing_live_failure_detail(&failure_reason),
                     duration_ms: latency_ms,
                 }],
                 tool_calls: vec![CopilotToolCall {
@@ -920,12 +979,56 @@ fn finish_chat(prepared: &PreparedChat, live: LiveOutcome, latency_ms: u64) -> C
     }
 }
 
+fn finish_credit_follow_up(prepared: &PreparedChat, latency_ms: u64) -> ChatMessageResponse {
+    let reply_body = freeform_reply(prepared, false);
+    let reply = prepared.de_anonymizer.restore(&reply_body);
+    let amount = prepared
+        .proposed_credit_brl
+        .or_else(|| prepared.skill_proposal.as_ref().map(|p| p.amount_brl))
+        .map(format_brl)
+        .unwrap_or_else(|| "the HITL card amount".to_string());
+    ChatMessageResponse {
+        order_id: prepared.order_id.clone(),
+        reply,
+        skill_used: None,
+        mode: "local-context".to_string(),
+        model: None,
+        latency_ms,
+        thought_steps: vec![CopilotThoughtStep {
+            id: "th-local-context-1".to_string(),
+            step: "Local skill summary".to_string(),
+            detail: format!(
+                "Answered from the HITL courtesy credit already on this order ({amount}) without calling the live assistant."
+            ),
+            duration_ms: latency_ms,
+        }],
+        tool_calls: vec![CopilotToolCall {
+            id: "local-template".to_string(),
+            tool: "local-template".to_string(),
+            status: "ok".to_string(),
+            latency_ms,
+        }],
+        proposal: None,
+        failure_reason: None,
+    }
+}
+
 async fn chat_messages_handler(Json(req): Json<ChatMessageRequest>) -> impl IntoResponse {
     let started = Instant::now();
     let prepared = match prepare_chat(req) {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
+    // Credit amount follow-ups (e.g. "why Approve 29.80?") are answered from the canvas HITL
+    // proposal so the operator is not left on "Copilot is working…" while a geo-blocked model hangs.
+    if can_answer_credit_follow_up(&prepared) {
+        let latency_ms = started.elapsed().as_millis().max(1) as u64;
+        return (
+            StatusCode::OK,
+            Json(finish_credit_follow_up(&prepared, latency_ms)),
+        )
+            .into_response();
+    }
     let live = try_live_llm_reply(&prepared).await;
     let latency_ms = started.elapsed().as_millis().max(1) as u64;
     (
@@ -999,6 +1102,123 @@ mod tests {
             .tool_calls
             .iter()
             .all(|call| !ALLOWED_LIVE_TOOLS.contains(&call.tool.as_str())));
+        let thought = response
+            .thought_steps
+            .first()
+            .expect("fallback thought step");
+        assert_eq!(thought.step, "Local skill summary");
+        assert!(
+            thought.detail.contains("local skill summary"),
+            "thought detail should be operator-facing: {}",
+            thought.detail
+        );
+        assert!(
+            !thought.detail.contains("ProviderResponseError")
+                && !thought.detail.contains("Live call failed:")
+                && !thought.detail.contains("{\"error\""),
+            "thought detail leaked raw provider payload: {}",
+            thought.detail
+        );
+    }
+
+    #[test]
+    fn region_403_thought_detail_is_operator_facing() {
+        let detail = operator_facing_live_failure_detail(
+            "provider request failed: ProviderResponseError: status 403 Forbidden: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403}}",
+        );
+        assert!(detail.contains("region"));
+        assert!(!detail.contains("ProviderResponseError"));
+        assert!(!detail.contains("403 Forbidden"));
+    }
+
+    #[test]
+    fn freeform_credit_follow_up_skips_live_model_and_explains_hitl_amount() {
+        let prepared = prepare_chat(ChatMessageRequest {
+            order_id: "OL-94821-SP".to_string(),
+            prompt: "but why 'Approve 29.80'?".to_string(),
+            messages: vec![
+                ChatHistoryMessage {
+                    role: "user".to_string(),
+                    content: "/courtesy-credit analyze order OL-94821-SP".to_string(),
+                },
+                ChatHistoryMessage {
+                    role: "assistant".to_string(),
+                    content: "A courtesy credit of R$ 25,00 is ready for this order.".to_string(),
+                },
+            ],
+            skill: None,
+            order_context: Some(serde_json::json!({
+                "orderStatus": "shipped",
+                "slaBadgeText": "SLA BREACHED (+8.4 Days)",
+                "proposedCreditBrl": 29.8
+            })),
+        })
+        .expect("request should be accepted");
+        assert!(can_answer_credit_follow_up(&prepared));
+        let response = finish_credit_follow_up(&prepared, 3);
+        assert_eq!(response.mode, "local-context");
+        assert!(response.failure_reason.is_none());
+        assert!(response.reply.contains("R$ 29,80"));
+        assert!(response.reply.contains("HITL") || response.reply.contains("Approve"));
+        assert!(!response.reply.contains("ProviderResponseError"));
+        let thought = response.thought_steps.first().expect("thought");
+        assert_eq!(thought.step, "Local skill summary");
+        assert!(thought.detail.contains("HITL"));
+        assert!(!thought.detail.contains("403"));
+        assert_operator_safe(&response.reply);
+    }
+
+    #[test]
+    fn region_403_fallback_keeps_raw_error_out_of_thought_detail() {
+        let prepared = prepare_chat(ChatMessageRequest {
+            order_id: "OL-94821-SP".to_string(),
+            prompt: "what should I tell the customer?".to_string(),
+            messages: Vec::new(),
+            skill: None,
+            order_context: Some(serde_json::json!({
+                "orderStatus": "shipped",
+                "slaBadgeText": "SLA BREACHED (+8.4 Days)"
+            })),
+        })
+        .expect("request should be accepted");
+        let response = finish_chat(
+            &prepared,
+            failed(
+                LiveFailureKind::LiveCall,
+                "provider request failed: ProviderResponseError: status 403 Forbidden: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403}}",
+            ),
+            12,
+        );
+        assert_local_template(
+            &response,
+            "provider request failed: ProviderResponseError: status 403 Forbidden: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403}}",
+        );
+        assert!(!response.reply.contains("ProviderResponseError"));
+        assert_operator_safe(&response.reply);
+    }
+
+    #[test]
+    fn courtesy_credit_uses_proposed_credit_from_order_context() {
+        let prepared = prepare_chat(ChatMessageRequest {
+            order_id: "OL-94821-SP".to_string(),
+            prompt: "/courtesy-credit analyze order OL-94821-SP".to_string(),
+            messages: Vec::new(),
+            skill: Some("courtesy-credit".to_string()),
+            order_context: Some(serde_json::json!({
+                "orderStatus": "shipped",
+                "slaBadgeText": "SLA BREACHED (+8.4 Days)",
+                "proposedCreditBrl": 29.8
+            })),
+        })
+        .expect("request should be accepted");
+        let response = finish_chat(
+            &prepared,
+            failed(LiveFailureKind::LiveCall, "live model connection refused"),
+            7,
+        );
+        let proposal = response.proposal.as_ref().expect("proposal");
+        assert_eq!(proposal.formatted_amount, "R$ 29,80");
+        assert!(response.reply.contains("R$ 29,80"));
     }
 
     #[tokio::test]
