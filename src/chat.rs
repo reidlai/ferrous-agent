@@ -1014,6 +1014,39 @@ fn finish_credit_follow_up(prepared: &PreparedChat, latency_ms: u64) -> ChatMess
     }
 }
 
+fn finish_local_skill(prepared: &PreparedChat, latency_ms: u64) -> ChatMessageResponse {
+    let reply_body = operator_reply(prepared, false);
+    let reply = prepared.de_anonymizer.restore(&reply_body);
+    let skill_label = prepared
+        .skill_name
+        .as_deref()
+        .unwrap_or("skill");
+    ChatMessageResponse {
+        order_id: prepared.order_id.clone(),
+        reply,
+        skill_used: prepared.skill_name.clone(),
+        mode: "skill-engine".to_string(),
+        model: None,
+        latency_ms,
+        thought_steps: vec![CopilotThoughtStep {
+            id: "th-skill-local-1".to_string(),
+            step: "Local skill summary".to_string(),
+            detail: format!(
+                "Returned the /{skill_label} summary from the order record and policy template without waiting on the live assistant."
+            ),
+            duration_ms: latency_ms,
+        }],
+        tool_calls: vec![CopilotToolCall {
+            id: "local-template".to_string(),
+            tool: "local-template".to_string(),
+            status: "ok".to_string(),
+            latency_ms,
+        }],
+        proposal: prepared.skill_proposal.clone(),
+        failure_reason: None,
+    }
+}
+
 async fn chat_messages_handler(Json(req): Json<ChatMessageRequest>) -> impl IntoResponse {
     let started = Instant::now();
     let prepared = match prepare_chat(req) {
@@ -1027,6 +1060,16 @@ async fn chat_messages_handler(Json(req): Json<ChatMessageRequest>) -> impl Into
         return (
             StatusCode::OK,
             Json(finish_credit_follow_up(&prepared, latency_ms)),
+        )
+            .into_response();
+    }
+    // Slash skills have deterministic local replies + HITL proposals. Do not block the
+    // sidecar on a geo-blocked / slow live model — freeform chat still uses the LLM path.
+    if prepared.skill_name.is_some() {
+        let latency_ms = started.elapsed().as_millis().max(1) as u64;
+        return (
+            StatusCode::OK,
+            Json(finish_local_skill(&prepared, latency_ms)),
         )
             .into_response();
     }
@@ -1276,8 +1319,9 @@ mod tests {
         assert!(body.proposal.is_some());
         assert!(!body.thought_steps.is_empty());
         match body.mode.as_str() {
-            "skill-engine-fallback" => {
-                assert!(body.failure_reason.is_some());
+            // Slash skills return the local template immediately (no live-LLM wait).
+            "skill-engine" => {
+                assert!(body.failure_reason.is_none());
                 assert!(body
                     .tool_calls
                     .iter()
@@ -1285,6 +1329,18 @@ mod tests {
                 assert!(body.reply.contains("Approve"));
                 assert!(!body.reply.contains("AD-8"));
                 assert!(!body.reply.to_ascii_lowercase().contains("sandboxed"));
+                assert_eq!(
+                    body.thought_steps.first().map(|t| t.step.as_str()),
+                    Some("Local skill summary")
+                );
+            }
+            "skill-engine-fallback" => {
+                assert!(body.failure_reason.is_some());
+                assert!(body
+                    .tool_calls
+                    .iter()
+                    .any(|call| call.id == "local-template"));
+                assert!(body.reply.contains("Approve"));
             }
             "llm" => {
                 assert!(body.failure_reason.is_none());
