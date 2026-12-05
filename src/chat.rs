@@ -1017,10 +1017,7 @@ fn finish_credit_follow_up(prepared: &PreparedChat, latency_ms: u64) -> ChatMess
 fn finish_local_skill(prepared: &PreparedChat, latency_ms: u64) -> ChatMessageResponse {
     let reply_body = operator_reply(prepared, false);
     let reply = prepared.de_anonymizer.restore(&reply_body);
-    let skill_label = prepared
-        .skill_name
-        .as_deref()
-        .unwrap_or("skill");
+    let skill_label = prepared.skill_name.as_deref().unwrap_or("skill");
     ChatMessageResponse {
         order_id: prepared.order_id.clone(),
         reply,
